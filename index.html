@@ -132,6 +132,11 @@ const S = {
   boardingTime: 0,    // 'departing': countdown until the 運行指示灯 lights
   goFlash: 0,         // seconds the lit lamp stays on screen after it lights
   prevAccel: 0,
+  feltAccel: 0,       // acceleration as the passengers feel it: lags the real one by JOLT_LAG
+  hardHalt: null,     // {notch, soft} of the section's last halt with too much brake on
+  jolting: 0,         // weight of the jolt in progress, already counted
+  missFlash: 0,       // seconds the 停車駅通過 notice stays on the TIMS
+  joltFlash: 0,       // seconds the 衝動 notice stays on the TIMS
   speedViolations: 0,
   comfortViolations: 0,
   lastViolationCheck: 0,
@@ -141,15 +146,14 @@ const S = {
 // HELPERS (unchanged game logic)
 // ============================================================
 function loopPos(p) { return p % TOTAL_LOOP; }
-function getNextStationIndex(pos) {
-  const lp = loopPos(pos);
-  for (let i = 0; i < STATIONS.length; i++) if (STATIONS[i].pos > lp) return i;
-  return 0;
-}
-function distanceToNextStation(pos) {
-  const lp = loopPos(pos), si = getNextStationIndex(pos), sp = STATIONS[si].pos;
-  if (sp > lp) return sp - lp;
-  return (TOTAL_LOOP - lp) + sp;
+// Signed distance (m) to the stop line the train is running to: negative = past it.
+// The target is always the station after the current one, never "the next line
+// ahead" — a train halted just short still has its own station's line in front.
+function targetDist() {
+  let d = STATIONS[(S.currentStation+1) % STATIONS.length].pos - loopPos(S.train.position);
+  if (d >  TOTAL_LOOP/2) d -= TOTAL_LOOP;
+  if (d < -TOTAL_LOOP/2) d += TOTAL_LOOP;
+  return d;
 }
 // Speed limits come from track geometry alone: each curve zone carries a limit
 // set by its radius, active from the curve's start to its end; on straight
@@ -194,7 +198,7 @@ function formatTime(s) {
   return String(m).padStart(2,'0')+':'+String(sec).padStart(2,'0');
 }
 function evaluateStopScore(err) {
-  if (err < 0.3) return 40; if (err < 0.5) return 38;
+  if (err <= STOP_EXACT) return 40; if (err < 0.5) return 38;
   if (err < 1.0) return 35; if (err < 2.0) return 30;
   if (err < 3.0) return 25; if (err < 5.0) return 20;
   if (err < 8.0) return 10; if (err < 15.0) return 5;
@@ -255,15 +259,21 @@ function getRank(sc) {
 // ============================================================
 // Each section: stop → score summary (wait for 確定) → doors close → the
 // 運行指示灯 lights → only then can the train be driven and the clock runs.
+const JOLT_LAG = 0.5;        // s — how fast passengers adjust to a change of acceleration
+const JOLT_MAX = 3.55;       // km/h/s of unbraced change that counts as a 衝動
+const EB_JOLT = 3;           // an emergency application counts as this many
+const SOFT_STOP = 3;         // halting at B3 or lighter is smooth; each notch above costs a 衝動
 const DEPART_T = 3.2;        // seconds from 確定 until the 運行指示灯 lights
 const ARRIVE_ZONE = 10;      // halting within this many metres short of the line is a clean stop
+const STOP_EXACT = 0.3;      // within this of the line, either side, is dead on
 const OVERRUN_MAX = 120;     // halting past the line still arrives (with a penalty) up to here
+const SETBACK_V = 1.4;       // m/s when setting back to the line (about 5 km/h)
 const OVERRUN_PENALTY = 15;  // stop-score points lost for halting past the line
 function startGame() {
   S.phase='departing'; S.train.position=0; S.train.speed=0;
   S.train.lever=0; S.train.emergency=false;
   S.currentStation=0; S.stationsVisited=[]; S.totalScore=0; S.elapsedTime=0; S.segTime=0;
-  S.boardingTime=DEPART_T; S.goFlash=0; S.prevAccel=0; S.speedViolations=0; S.comfortViolations=0;
+  S.boardingTime=DEPART_T; S.goFlash=0; S.prevAccel=0; S.feltAccel=0; S.jolting=0; S.joltFlash=0; S.missFlash=0; S.speedViolations=0; S.comfortViolations=0; S.hardHalt=null;
   S.lastViolationCheck=0;
   OV.style.display='none'; OV.innerHTML='';
 }
@@ -272,27 +282,33 @@ function departFromStation() {
   if (S.phase!=='stopped') return;
   if (S.currentStation===0 && S.stationsVisited.length>1) { S.phase='result'; showResult(); return; }
   S.phase='departing'; S.boardingTime=DEPART_T;
-  S.speedViolations=0; S.comfortViolations=0; S.prevAccel=0;
+  S.speedViolations=0; S.comfortViolations=0; S.hardHalt=null; S.prevAccel=0; S.feltAccel=0; S.jolting=0; S.joltFlash=0; S.missFlash=0;
 }
 function arriveAtStation() {
-  // The target is always the station after the current one — getNextStationIndex
-  // would skip ahead if the train has rolled past the stop line.
-  const si = (S.currentStation+1) % STATIONS.length;
-  let sd = STATIONS[si].pos - loopPos(S.train.position);
-  if (sd >  TOTAL_LOOP/2) sd -= TOTAL_LOOP;
-  if (sd < -TOTAL_LOOP/2) sd += TOTAL_LOOP;
+  const si = (S.currentStation+1) % STATIONS.length, sd = targetDist();
   const stopError = Math.abs(sd);
   let stopScore = evaluateStopScore(stopError);
-  if (sd < 0) stopScore = Math.max(0, stopScore - OVERRUN_PENALTY);   // halted past the line
+  if (sd < -STOP_EXACT) stopScore = Math.max(0, stopScore - OVERRUN_PENALTY);   // halted past the line
   const speedScore = Math.max(0, 30 - S.speedViolations*5);
   const comfortScore = Math.max(0, 20 - S.comfortViolations*3);
+  // past the line: the train sets back to it, and the time that takes is on the clock
+  const backT = sd < -STOP_EXACT ? stopError/SETBACK_V : 0;
+  if (backT) { S.segTime += backT; S.elapsedTime += backT; S.train.position += sd; }
   const timeScore = getTimeScore(si, S.segTime);
   const st = stopScore+speedScore+comfortScore+timeScore;
   S.totalScore += st;
   S.stationsVisited.push({stationId:si,name:STATIONS[si].name,scores:{stop:stopScore,speed:speedScore,comfort:comfortScore,time:timeScore},total:st,
-    stopErr:sd, segTime:S.segTime, segDue:sectionDue(si), speedV:S.speedViolations, comfortV:S.comfortViolations});
+    stopErr:sd, segTime:S.segTime, segDue:sectionDue(si), speedV:S.speedViolations, comfortV:S.comfortViolations, hardHalt:S.hardHalt, backT});
   S.currentStation = si;
   S.phase='stopped';   // the summary stays up until the driver presses 確定
+}
+// ran through without stopping: the section scores nothing and the next one starts at once
+function missStation(si) {
+  S.stationsVisited.push({stationId:si,name:STATIONS[si].name,scores:{stop:0,speed:0,comfort:0,time:0},total:0,missed:true});
+  S.currentStation = si;
+  if (si===0) { S.phase='result'; showResult(); return; }   // missed the last stop: the lap is over
+  S.phase='running'; S.segTime=0; S.missFlash=6;
+  S.speedViolations=0; S.comfortViolations=0; S.hardHalt=null;
 }
 function showResult() {
   const r = getRank(S.totalScore);
@@ -309,7 +325,7 @@ function showResult() {
   h+=`<div>乗り心地: ${tc}/${S.stationsVisited.length*20}</div>`;
   h+=`<div>定時性:   ${tt}/${S.stationsVisited.length*10}</div></div>`;
   h+=`<div class="station-scores"><h3>駅別成績</h3>`;
-  for(const v of S.stationsVisited) h+=`<div class="station-row"><span>${v.name}</span><span>${v.total}/100</span></div>`;
+  for(const v of S.stationsVisited) h+=`<div class="station-row"><span>${v.name}</span><span>${v.missed ? '通過 ' : ''}${v.total}/100</span></div>`;
   h+=`</div><div class="restart-hint">Press ENTER to restart</div></div>`;
   OV.innerHTML=h; OV.style.display='flex';
 }
@@ -413,9 +429,10 @@ function updatePhysics(dt) {
   else if (t.lever > 0) a = PHYSICS.ACCEL_MAX * (t.lever / 5);      // power P1..P5
   else a = -PHYSICS.COAST_DECEL;                                     // neutral coast
   a -= gradeAt(t.position)*GRADE_ACC;                               // 勾配: 34‰ ≈ 1.2 km/h/s
-  t.speed = Math.max(0, Math.min(PHYSICS.MAX_SPEED, t.speed+a*dt));
+  const v0 = t.speed;
+  t.speed = Math.max(0, Math.min(PHYSICS.MAX_SPEED, v0+a*dt));
   t.position += (t.speed/3.6)*dt;
-  return a;
+  return dt > 0 ? (t.speed-v0)/dt : 0;                              // what the train really did: 0 when held at MAX_SPEED
 }
 
 // ============================================================
@@ -432,28 +449,40 @@ function updateGame(dt) {
   if (S.phase==='stopped') return;   // waiting for 確定 on the summary
   S.elapsedTime += dt; S.segTime += dt;
   if (S.goFlash > 0) S.goFlash -= dt;
-  const accel = updatePhysics(dt);
+  const moving = S.train.speed > 0, accel = updatePhysics(dt);
+  S.prevAccel = accel;
   S.lastViolationCheck += dt;
   if (S.lastViolationCheck>0.5) {
     S.lastViolationCheck=0;
     if (S.train.speed > getSpeedLimit(S.train.position)+2) S.speedViolations++;
   }
-  const pa=S.prevAccel; S.prevAccel=accel;
-  if (Math.abs(accel-pa)>5.0 && S.train.speed>5) S.comfortViolations++;
-  const dist = distanceToNextStation(S.train.position);
-  if (dist<800 && S.phase==='running') S.phase='approaching';
-  // Signed distance to the target's stop line (negative = already past it).
+  // 衝動: the acceleration ran away from what passengers have braced for (EB, or
+  // the handle thrown across many notches at once). One jolt counts once.
+  const jerk = Math.abs(accel - S.feltAccel);        // before the lag moves on, so the frame rate can't dilute it
+  S.feltAccel += (accel - S.feltAccel)*(1 - Math.exp(-dt/JOLT_LAG));
+  if (S.joltFlash > 0) S.joltFlash -= dt;
+  if (S.missFlash > 0) S.missFlash -= dt;
+  const jolt = S.train.emergency ? EB_JOLT : jerk > JOLT_MAX ? 1 : 0;   // EB always counts, even from hard braking
+  if (jolt > S.jolting && S.train.speed > 5) { S.comfortViolations += jolt - S.jolting; S.jolting=jolt; S.joltFlash=2.5; }
+  else if (!S.train.emergency && jerk < JOLT_MAX/2) S.jolting=0;
+  // halting with the brake still on throws everyone back, wherever it happens. A
+  // downgrade eats part of the brake, so it allows that many more notches; a climb
+  // is deliberately not held against the driver.
+  if (moving && S.train.speed === 0) {
+    const notch = S.train.emergency ? 9 : -S.train.lever;
+    const soft = SOFT_STOP + Math.max(0, Math.round(-gradeAt(S.train.position)*GRADE_ACC/(PHYSICS.BRAKE_MAX/8)));
+    if (notch > soft) { S.comfortViolations += notch - soft; S.hardHalt = {notch, soft}; S.joltFlash=2.5; }
+  }
   // Halting within ARRIVE_ZONE short of the line is a clean arrival; halting past
   // it still arrives, with a penalty. Running OVERRUN_MAX beyond misses the stop.
-  const ti = (S.currentStation+1) % STATIONS.length;
-  let sd = STATIONS[ti].pos - loopPos(S.train.position);
-  if (sd >  TOTAL_LOOP/2) sd -= TOTAL_LOOP;
-  if (sd < -TOTAL_LOOP/2) sd += TOTAL_LOOP;
+  const ti = (S.currentStation+1) % STATIONS.length, sd = targetDist();
+  const sec = (STATIONS[ti].pos - STATIONS[S.currentStation].pos + TOTAL_LOOP) % TOTAL_LOOP;
+  if (S.phase==='running' && sd < Math.min(800, sec*0.75)) S.phase='approaching';
   if (S.phase==='approaching' && sd < -OVERRUN_MAX) {
-    S.phase='running';
-    S.currentStation = ti;   // station missed — everything now targets the next one
+    missStation(ti);         // everything now targets the next one
+    return;
   }
-  if (S.train.speed===0 && sd <= ARRIVE_ZONE && sd >= -OVERRUN_MAX && (S.train.lever < 0 || S.phase==='approaching'))
+  if (S.train.speed===0 && sd <= ARRIVE_ZONE && sd >= -OVERRUN_MAX)
     arriveAtStation();
 }
 
@@ -1468,14 +1497,15 @@ function drawCatenary() {
 // SCENE: LINESIDE SIGNS & SIGNALS  (anchored to the world, not the train)
 // ============================================================
 function drawSpeedSign(z, lim) {
+  const paint = ENV.night ? glow : haze;             // retroreflective: the headlight lights it up
   const base = CAM.project(-2.55, 0, z), top = CAM.project(-2.55, 2.15, z);
   const s = base.s;
   X.fillStyle = haze(z, 92, 94, 98);
   X.fillRect(base.x - 0.05*s, top.y, Math.max(1, 0.10*s), base.y-top.y);
   const c = CAM.project(-2.55, 2.6, z), r = Math.max(2, 0.44*s);
   X.beginPath(); X.arc(c.x, c.y, r, 0, Math.PI*2);
-  X.fillStyle = haze(z, 236,236,230); X.fill();
-  X.lineWidth = Math.max(1, r*0.17); X.strokeStyle = haze(z, 186,44,44); X.stroke();
+  X.fillStyle = paint(z, 236,236,230); X.fill();
+  X.lineWidth = Math.max(1, r*0.17); X.strokeStyle = paint(z, 186,44,44); X.stroke();
   if (r > 7) {
     X.textBaseline = 'middle';
     text(lim, c.x, c.y, `bold ${Math.floor(r*1.05)}px monospace`, '#1a1a1a', 'center');
@@ -1512,23 +1542,24 @@ function drawSignal(z, aspect) {
 function drawGradePost(z, g) {
   const base = CAM.project(-2.35, 0, z), top = CAM.project(-2.35, 1.15, z), s = base.s;
   if (s < 1.5) return;
+  const paint = ENV.night ? glow : haze;                   // retroreflective
   X.fillStyle = haze(z, 226, 226, 220);
   X.fillRect(base.x - 0.05*s, top.y, Math.max(1, 0.10*s), base.y - top.y);
   const tilt = g === 0 ? 0 : (g > 0 ? -1 : 1)*0.22*s;      // arm rises on a climb
-  X.strokeStyle = haze(z, 236, 236, 230); X.lineWidth = Math.max(1, 0.12*s); X.lineCap = 'butt';
+  X.strokeStyle = paint(z, 236, 236, 230); X.lineWidth = Math.max(1, 0.12*s); X.lineCap = 'butt';
   X.beginPath(); X.moveTo(top.x, top.y + 0.1*s); X.lineTo(top.x + 0.7*s, top.y + 0.1*s + tilt); X.stroke();
   if (s > 18) {
     X.textBaseline = 'middle';
     text(g === 0 ? 'L' : String(Math.abs(g)), top.x + 0.42*s, top.y - 0.16*s + tilt*0.6,
-         `bold ${Math.floor(0.24*s)}px monospace`, haze(z, 30, 30, 34), 'center');
+         `bold ${Math.floor(0.24*s)}px monospace`, ENV.night ? glow(z, 236, 236, 230) : haze(z, 30, 30, 34), 'center');
     X.textBaseline = 'alphabetic';
   }
 }
 
 function drawLineside() {
   const lp = loopPos(S.train.position);
-  const dist = distanceToNextStation(S.train.position);
-  const aspect = dist < 250 ? '#ff3b30' : dist < 700 ? '#ffcc00' : '#34c759';
+  const dist = targetDist();
+  const aspect = dist < 0 ? '#34c759' : dist < 250 ? '#ff3b30' : dist < 700 ? '#ffcc00' : '#34c759';
   const items = [];
   for (const st of STATIONS) {
     // home signal 520 m out — but on short sections (日暮里 is 500 m) keep it
@@ -1586,6 +1617,7 @@ function drawE235(ox, zF, L, parked) {
   const k = lit(ox > 0 ? 'l' : 'r');                // the side facing us, in sun or shade
   const body = (parked ? [148,152,156] : [206,210,214]).map(c => c*k);
   const green= (parked ? [110,150,44]  : [154,205,50]).map(c => c*k);
+  const lamps = ENV.night && !parked;               // saloon lights shine through the windows
   const CAR = 20;
   for (let z1 = zE; z1 > zN; ) {                 // 18 m chunks, far -> near
     // zb is captured by the closure — z1 mutates before DL is flushed
@@ -1593,7 +1625,7 @@ function drawE235(ox, zF, L, parked) {
     DL.push({z: zb, pr: 1, f: () => {
       wall(near, 0.30, 3.66, z0, zb, haze(zm, body[0], body[1], body[2]));   // body side
       wall(near, 0.30, 0.62, z0, zb, haze(zm, 64, 66, 70));                  // underframe
-      wall(near, 2.25, 3.05, z0, zb, haze(zm, 38, 42, 48));                  // window band
+      wall(near, 2.25, 3.05, z0, zb, lamps ? glow(zm, 226, 218, 190) : haze(zm, 38, 42, 48));                  // window band
       // per-car details, anchored to the trainset
       for (let c = Math.floor((z0-zF)/CAR); c <= Math.ceil((zb-zF)/CAR); c++) {
         const zc = zF + c*CAR;
@@ -1605,7 +1637,7 @@ function drawE235(ox, zF, L, parked) {
           const zd = zc + doff;
           if (zd > z0 && zd < zb) {
             wall(near, 0.55, 3.05, zd-0.65, zd+0.65, haze(zm, green[0], green[1], green[2]));
-            wall(near, 2.28, 2.98, zd-0.42, zd+0.42, haze(zm, 42, 48, 52));  // door windows
+            wall(near, 2.28, 2.98, zd-0.42, zd+0.42, lamps ? glow(zm, 226, 218, 190) : haze(zm, 42, 48, 52));  // door windows
           }
         }
         const za = zc + 7.2;                                                 // roof AC unit
@@ -1637,7 +1669,7 @@ function drawE235(ox, zF, L, parked) {
     face(ox-1.42, ox+1.42, 3.75, 3.95, zF, haze(zF, 150, 154, 158));  // roof cap
     face(ox-1.18, ox+1.18, 1.55, 3.62, zF, haze(zF, 22, 26, 30));     // the big black window
     face(ox-1.18, ox+1.18, 3.30, 3.62, zF, haze(zF, green[0], green[1], green[2])); // green crown
-    face(ox-0.42, ox+0.42, 2.92, 3.22, zF, haze(zF, 244, 168, 70));   // destination LED
+    face(ox-0.42, ox+0.42, 2.92, 3.22, zF, (lamps ? glow : haze)(zF, 244, 168, 70));   // destination LED
     face(ox-1.30, ox+1.30, 0.05, 0.60, zF, haze(zF, 72, 76, 80));     // skirt
     if (!parked) {
       X.fillStyle = '#ffedb0';
@@ -1964,16 +1996,21 @@ function drawStations() {
 }
 
 // ============================================================
-// HEADLIGHT & RAIN — drawn over the finished forward view
+// HEADLIGHT & RAIN
 // ============================================================
+// Colour-dodge multiplies what is already there, so rails and sleepers keep their
+// contrast; nested strips feather the beam's sides (fewer where it hardly shows or
+// frames are scarce, each strong enough to add up to the same light).
 function drawHeadlight() {
   if (ENV.time === 'day' && !ENV.rain) return;
-  const a = ENV.night ? 0.42 : ENV.time === 'eve' ? 0.1 : 0.06;
-  X.globalCompositeOperation = 'lighter';
-  for (let i = 0; i < 8; i++) {
-    const z1 = ZSEG[i], z2 = ZSEG[i+1], k = a*Math.pow(1 - z1/ZSEG[8], 1.5);
-    slab(-1.7, 1.7, -0.26, z1, z2, `rgba(255,236,200,${k.toFixed(3)})`);
-  }
+  const hws = LOWQ || !ENV.night ? [1.5, 2.7] : [0.9, 1.5, 2.1, 2.7, 3.3];
+  const a = 1 - Math.pow(1 - (ENV.night ? 0.30 : ENV.time === 'eve' ? 0.05 : 0.03), 5/hws.length);
+  X.globalCompositeOperation = 'color-dodge';
+  for (const hw of hws)
+    for (let i = 0; i < 8; i++) {
+      const k = 255*a*Math.pow(1 - ZSEG[i]/ZSEG[8], 1.2);
+      slab(-hw, hw, -0.26, ZSEG[i], ZSEG[i+1], `rgb(${Math.round(k)},${Math.round(k*0.94)},${Math.round(k*0.80)})`);
+    }
   X.globalCompositeOperation = 'source-over';
 }
 // Falling rain as world particles: they stream toward the cab as it moves.
@@ -2131,6 +2168,9 @@ function drawCabShell() {
     X.fillRect(u*sw*3 - sw, wy + wh*(0.25 + hash(i*5)*0.3), sw*(0.3 + hash(i*7)*0.6), wh*(0.1 + hash(i*9)*0.3));
   }
   X.fillStyle = 'rgba(150,180,205,0.18)'; X.fillRect(0, wy, sw, wh);
+  X.globalCompositeOperation = 'multiply';                                 // time of day and weather
+  X.fillStyle = `rgb(${ENV.grade.map(c => Math.round(c*255)).join(',')})`; X.fillRect(0, wy, sw, wh);
+  X.globalCompositeOperation = 'source-over';
   X.fillStyle = '#0b0c0e'; X.fillRect(sw-2, wy, 3, wh);                    // seal
   const pil = X.createLinearGradient(sw, 0, wx, 0);
   pil.addColorStop(0,'#14171a'); pil.addColorStop(0.5,'#2c3136'); pil.addColorStop(1,'#191c1f');
@@ -2257,7 +2297,8 @@ function drawMasterController() {
     X.fillStyle = zc; X.fillRect(cx + bw*0.06*k, y - stepY*0.42, Math.max(2, bw*0.012*k), stepY*0.84);
     X.fillStyle = '#8c949b'; X.fillRect(cx + bw*0.035*k, y-0.5, bw*0.02*k, 1);
     if (stepY >= fs*0.95 || [0, 5, 9, 14].includes(i))   // cramped scale: label the key notches only
-      text(NOTCHES[i], cx + bw*0.09*k, y, `${Math.floor(fs*1.1*k)}px monospace`, '#c9ced3', 'start');
+      text(NOTCHES[i], cx + bw*0.225*k, y, `${i===idx?'bold ':''}${Math.floor(fs*1.1*k)}px monospace`,   // clear of the grip
+           i===idx ? '#ffe08a' : '#a3a9af', 'start');
   }
 
   // handle: rubber boot in the slot, shaft, then the T-grip ahead of it
@@ -2448,6 +2489,40 @@ function clockTime(s) {
   return [Math.floor(t/3600)%24, Math.floor(t/60)%60, t%60].map(v => String(v).padStart(2,'0')).join(':');
 }
 
+// the stop is scored to a fraction of a metre, so the last 20 m read in decimetres
+function distText(d) {
+  return d < 20 ? d.toFixed(1)+' m' : d < 1000 ? Math.round(d)+' m' : (d/1000).toFixed(2)+' km';
+}
+
+// The message line: [text, colour], the most urgent first.
+function timsMessage() {
+  const RED = '#ff6b5e', ORANGE = '#ff9f43', YELLOW = '#ffd166', BLUE = '#5ac8fa', GREEN = '#7ee0a8', GREY = '#6f8ea3';
+  if (S.phase === 'stopped') return [`停車中 — 成績を確認して 確定 (${TOUCH ? 'タップ' : 'Enter'})`, BLUE];
+  if (S.phase === 'departing') return [S.boardingTime > DEPART_T-1.2 ? '戸閉中' : '運行指示灯 点灯待ち', GREEN];
+  if (!canDrive()) return ['', GREEN];
+  const v = S.train.speed, sd = targetDist(), here = STATIONS[(S.currentStation+1) % STATIONS.length].name;
+  const limit = getSpeedLimit(S.train.position), nl = getNextCurveLimit(S.train.position);
+  const near = S.phase === 'approaching';
+  // deceleration (km/h/s) needed to get from v down to vt within d metres, and
+  // whether the train, gradient included, is already managing it
+  const needed = (vt, d) => (v*v - vt*vt)/3.6/2/d;
+  const lacking = (need, floor) => need > floor && need > -S.prevAccel + 0.2;
+  const stop = near && sd > 0 ? needed(0, Math.max(1, sd)) : 0;
+  // a curve beyond the stop line can wait until the train has stopped
+  const curve = nl && nl.limit < limit && nl.dist < 300 && nl.dist < sd && v > nl.limit + 2;
+  const curveTxt = curve && `カーブ制限 ${nl.limit} km/h (${Math.round(nl.dist)}m)`;
+  if (v > limit) return ['⚠ 速度超過', RED];
+  if (near && sd < -STOP_EXACT) return [`⚠ 停止線 行き過ぎ — あと ${Math.max(0, Math.round(OVERRUN_MAX + sd))} m 以内に停車`, RED];
+  if (lacking(stop, 2.9)) return ['▼▼ ブレーキ不足 — 強めてください', ORANGE];
+  if (curve && lacking(needed(nl.limit, Math.max(5, nl.dist)), 1.2)) return [`▼▼ ${curveTxt} — ブレーキ不足`, ORANGE];
+  if (S.missFlash > 0) return [`⚠ ${STATIONS[S.currentStation].name} 停車駅通過 — 区間 0 点`, RED];
+  if (S.joltFlash > 0) return ['⚠ 衝動 — ノッチは少しずつ', ORANGE];
+  if (lacking(stop, 1.7)) return ['▼ 減速してください', YELLOW];
+  if (curve) return [`▼ この先 ${curveTxt}`, YELLOW];
+  if (near && v === 0 && sd > ARRIVE_ZONE) return [`停止位置まで あと ${Math.round(sd)} m — 前進してください`, BLUE];
+  return [near && sd < 400 ? `まもなく ${here}` : '走行中', GREY];
+}
+
 // big: drawn enlarged over the windscreen (tap the TIMS to toggle). On a small
 // screen the panel in the desk switches to a compact layout with larger type.
 function drawTims(big) {
@@ -2461,30 +2536,16 @@ function drawTims(big) {
   const compact = !big && h < 170;
   const fs = compact ? Math.max(9, h*0.1) : Math.max(8, Math.min(w*0.0197, h*0.06));
   const F = (k, jp, b) => `${b?'bold ':''}${Math.floor(fs*k)}px ${jp ? JP : 'monospace'}`;
-  // Target is always the station after the current one — stable while stopped,
-  // short of the line and past it (getNextStationIndex is not,
-  // since it flips the moment the stop line is crossed).
-  const si = (S.currentStation+1) % STATIONS.length;
-  let dist = STATIONS[si].pos - loopPos(S.train.position);
-  if (dist <= 0) dist += TOTAL_LOOP;
-  const over = dist > TOTAL_LOOP - 200;   // target line is just BEHIND us (overrun)
-  const overBy = over ? TOTAL_LOOP - dist : 0;
+  const si = (S.currentStation+1) % STATIONS.length, sd = targetDist();
+  const over = sd < 0, dist = Math.abs(sd);
   const limit = getSpeedLimit(S.train.position);
   const nl = getNextCurveLimit(S.train.position);
-  const late = S.elapsedTime - stationDueTime(si);
-  // phase message
-  let msg = '', col = '#7ee0a8';
-  switch (S.phase) {
-    case 'departing':   msg = S.boardingTime > DEPART_T-1.2 ? '戸閉中' : '運行指示灯 点灯待ち'; col = '#7ee0a8'; break;
-    case 'running':     msg = '走行中'; col = '#6f8ea3'; break;
-    case 'approaching': msg = '▼ 減速してください'; col = '#ffd166'; break;
-    case 'stopped':     msg = `停車中 — 成績を確認して 確定 (${TOUCH ? 'タップ' : 'Enter'})`; col = '#5ac8fa'; break;
-  }
-  if (S.phase==='approaching' && S.train.speed===0 && !over && dist > 10)
-    { msg = `停止位置まで あと ${Math.round(dist)} m — 前進してください`; col = '#5ac8fa'; }
-  if (nl && nl.limit < limit && nl.dist < 300 && S.train.speed > nl.limit + 2)
-    { msg = `▼ この先 カーブ制限 ${nl.limit} km/h (${Math.round(nl.dist)}m)`; col = '#ffd166'; }
-  if (S.train.speed > limit) { msg = '⚠ 速度超過'; col = '#ff6b5e'; }
+  const late = S.elapsedTime - stationDueTime(S.currentStation);   // shown while standing here
+  // under way: time left of this section's 運転時分, which is what gets scored
+  const left = Math.ceil(sectionDue(si) - S.segTime);
+  const timeCell = canDrive() ? ['区間残', left >= 0 ? `あと ${left}秒` : `+${-left}秒`, left < -5 ? '#ff9f8a' : left < 10 ? '#ffd166' : '#7ee0a8']
+                              : ['遅れ', late > 0 ? `+${Math.round(late)}秒` : '定時', late > 15 ? '#ff9f8a' : '#7ee0a8'];
+  const [msg, col] = timsMessage();
 
   X.textBaseline = 'middle';
   // header
@@ -2498,11 +2559,11 @@ function drawTims(big) {
   if (compact) {                       // next stop, distance and the three numbers that matter
     const by = y + hh + fs*0.3, bh = h - hh - fs*2.1, cw = w/3;
     text(STATIONS[si].name, x+fs*0.5, by+bh*0.3, F(1.35, true, true), '#ffffff');
-    const dtxt = over ? `行き過ぎ ${Math.round(overBy)} m` : dist < 1000 ? Math.round(dist)+' m' : (dist/1000).toFixed(2)+' km';
+    const dtxt = over ? `行き過ぎ ${distText(dist)}` : distText(dist);
     text(dtxt, x+w-fs*0.5, by+bh*0.3, F(1.25, false, true), over ? '#ff9f8a' : dist < 300 ? '#ffd166' : '#ffffff', 'end');
     [['制限', `${limit}`, S.train.speed > limit ? '#ff6b5e' : '#ffffff'],
      ['次制限', nl && nl.limit < limit ? `${nl.limit}/${Math.round(nl.dist)}m` : '---', '#ffd166'],
-     ['遅れ', late > 0 ? `+${Math.round(late)}秒` : '定時', late > 15 ? '#ff9f8a' : '#7ee0a8']]
+     timeCell]
       .forEach(([k, v, c], i) => {
         text(k, x + i*cw + fs*0.5, by+bh*0.78, F(0.75, true), '#7fa4b8');
         text(v, x + (i+1)*cw - fs*0.5, by+bh*0.78, F(1.0, true, true), c, 'end');
@@ -2539,11 +2600,12 @@ function drawTims(big) {
   const px = lx + lw + fs*0.6, pw = x + w - fs*0.5 - px;
   X.fillStyle = '#0b1c26'; X.fillRect(px, ty, pw, rh);
   text('次停車駅', px+fs*0.4, ty+rh/2, F(0.8, true), '#7fa4b8');
-  text(`${STATIONS[si].stopTime}秒停車`, px+pw-fs*0.4, ty+rh/2, F(0.8, true), '#7fa4b8', 'end');
+  const gr = Math.round(gradeAt(S.train.position));   // the gradient under the train: it helps or fights the brake
+  text(gr === 0 ? '勾配 L' : `勾配 ${gr > 0 ? '▲' : '▼'}${Math.abs(gr)}‰`, px+pw-fs*0.4, ty+rh/2, F(0.8, true),
+       Math.abs(gr) >= 10 ? '#ffd166' : '#7fa4b8', 'end');
   text(STATIONS[si].name, px+fs*0.4, ty+rh*1.85, F(1.6, true, true), '#ffffff');
   text(STATIONS[si].nameEn, px+fs*0.4, ty+rh*2.75, F(0.75), '#7fa4b8');
-  const dtxt = over ? `-${Math.round(overBy)} m`
-             : dist < 1000 ? Math.round(dist)+' m' : (dist/1000).toFixed(2)+' km';
+  const dtxt = (over ? '-' : '') + distText(dist);
   text(over ? '行き過ぎ' : '残距離', px+pw-fs*0.4, ty+rh*1.35, F(0.75, true), over ? '#ff9f8a' : '#7fa4b8', 'end');
   text(dtxt, px+pw-fs*0.4, ty+rh*2.35, F(1.35, false, true),
        over ? '#ff9f8a' : dist < 300 ? '#ffd166' : '#ffffff', 'end');
@@ -2551,7 +2613,7 @@ function drawTims(big) {
   const cells = [
     ['制限', `${limit}`, S.train.speed > limit ? '#ff6b5e' : '#ffffff'],
     ['次制限', nl && nl.limit < limit ? `${nl.limit}/${Math.round(nl.dist)}m` : '---', '#ffd166'],
-    ['遅れ', late > 0 ? `+${Math.round(late)}秒` : '定時', late > 15 ? '#ff9f8a' : '#7ee0a8'],
+    timeCell,
     ['得点', `${S.totalScore}`, '#ffd166'],
   ];
   const cy0 = ty + rh*3.4, cwid = pw/2;
@@ -2606,13 +2668,17 @@ function drawStopSummary() {
   text('区間成績', bx+bw-pad, by+fs*1.25, F(0.85), '#8fb3c6', 'right');
   // the details behind each score
   const e = v.stopErr, ea = Math.abs(e).toFixed(1);
-  const stopTxt = e < 0 ? `停止線を ${ea} m 行き過ぎ（−${OVERRUN_PENALTY}）` : Math.abs(e) < 0.3 ? '停止線ぴったり' : `停止線の ${ea} m 手前`;
+  const over = e < -STOP_EXACT, lost = Math.min(OVERRUN_PENALTY, evaluateStopScore(-e));   // the score stops at 0
+  const stopTxt = over ? `停止線を ${ea} m 行き過ぎ${lost > 0 ? `（−${lost}）` : ''}・後退 ${Math.round(v.backT)}秒` : e <= STOP_EXACT ? '停止線ぴったり' : `停止線の ${ea} m 手前`;
   const dt = Math.round(v.segTime - v.segDue);
   const timeTxt = `区間 ${formatTime(v.segTime)} ／ 予定 ${formatTime(v.segDue)}（${dt > 0 ? `${dt}秒遅れ` : dt < 0 ? `${-dt}秒早着` : '定時'}）`;
+  const hh = v.hardHalt;
+  const comfortTxt = hh ? `衝動 ${v.comfortV} 回 — ${hh.notch > 8 ? 'EB' : 'B'+hh.notch} のまま停車（B${hh.soft} 以下へ緩める）`
+                   : v.comfortV ? `急な衝動 ${v.comfortV} 回` : '衝動なし';
   const rows = [
-    ['停止精度', v.scores.stop, 40, stopTxt, e < 0],
+    ['停止精度', v.scores.stop, 40, stopTxt, over],
     ['速度遵守', v.scores.speed, 30, v.speedV ? `制限超過 ${v.speedV} 回` : '制限超過なし', v.speedV > 0],
-    ['乗り心地', v.scores.comfort, 20, v.comfortV ? `急な衝動 ${v.comfortV} 回` : '衝動なし', v.comfortV > 0],
+    ['乗り心地', v.scores.comfort, 20, comfortTxt, v.comfortV > 0],
     ['定時性',   v.scores.time, 10, timeTxt, dt > 5],
   ];
   const rh = fs*2.6;
@@ -2842,13 +2908,13 @@ function render() {
   drawBridgeShadows();
   drawRails(OPP_X, 130, true);
   drawRails(0, 130, false);
+  drawHeadlight();  // on the bare track bed: masts, platforms and trains then cover it
   drawCatenary();
   drawLineside();
   drawStations();   // platforms, trains and yard all queue depth chunks on DL…
   drawYard();
   drawOncoming();
   dlFlush();        // …painted together far -> near
-  drawHeadlight();
   drawRain();
   X.restore();
   drawCabShell();
@@ -2982,6 +3048,8 @@ const AUDIO = {
         this.tone(880, 0.08, 0.4); this.tone(1175, 0.08, 0.6, 'sine', 0.3);
       } else if (S.phase === 'running' && this.phase === 'departing') {   // 運行指示灯 lit
         this.tone(1568, 0.07, 0.25); this.tone(1568, 0.07, 0.25, 'sine', 0.3);
+        this.say(`次は、${nm}、${nm}。`);
+      } else if (S.phase === 'running') {               // ran through a stop: on to the next one
         this.say(`次は、${nm}、${nm}。`);
       } else if (S.phase === 'approaching') {
         this.say(`まもなく、${nm}です。`);
